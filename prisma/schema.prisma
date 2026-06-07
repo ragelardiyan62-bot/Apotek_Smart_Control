@@ -1,0 +1,223 @@
+// prisma/schema.prisma
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+// ─── ENUM ────────────────────────────────────────────────
+
+enum Role {
+  ADMIN
+  APOTEKER
+}
+
+enum StatusPemesanan {
+  MENUNGGU_ACC
+  MENUNGGU
+  DIKIRIM
+  DITERIMA
+  DIBATALKAN
+}
+
+enum TipeNotifikasi {
+  STOK_KRITIS
+  ROP_TERCAPAI
+  MENDEKATI_KADALUARSA
+}
+
+enum TipePergerakan {
+  MASUK
+  KELUAR
+  ADJUSTMENT
+}
+
+// ─── TABEL UTAMA ─────────────────────────────────────────
+
+model User {
+  id        String   @id @default(cuid())
+  nama      String
+  email     String   @unique
+  password  String
+  role      Role     @default(APOTEKER)
+  aktif     Boolean  @default(true)
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  stokMasuk StokMasuk[]
+  pemesanan Pemesanan[]
+}
+
+model Obat {
+  id          String  @id @default(cuid())
+  kode        String  @unique
+  nama        String
+  kategori    String
+  satuan      String
+  hargaBeli   Decimal @db.Decimal(12, 2)
+  stokSaatIni Int     @default(0)
+  stokMinimum Int // batas kritis, ditentukan manual
+  leadTimeDays Int // estimasi hari pengiriman dari supplier
+  aktif       Boolean @default(true)
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  batches         BatchObat[]
+  stokMasuk       StokMasuk[]
+  riwayatStok     RiwayatStok[]
+  prediksiStok    PrediksiStok[]
+  notifikasi      Notifikasi[]
+  detailPemesanan DetailPemesanan[]
+
+  @@index([kode])
+  @@index([nama])
+}
+
+// Tracking per batch — satu obat bisa punya banyak batch dengan kadaluarsa berbeda
+model BatchObat {
+  id                String   @id @default(cuid())
+  obatId            String
+  noBatch           String // nomor batch dari pabrik
+  tanggalKadaluarsa DateTime
+  jumlahAwal        Int // jumlah saat batch masuk
+  jumlahSisa        Int // jumlah sisa saat ini
+  createdAt         DateTime @default(now())
+  updatedAt         DateTime @updatedAt
+
+  obat        Obat          @relation(fields: [obatId], references: [id])
+  stokMasuk   StokMasuk[]
+  riwayatStok RiwayatStok[]
+  notifikasi  Notifikasi[]
+
+  @@index([obatId])
+  @@index([tanggalKadaluarsa])
+}
+
+model Supplier {
+  id              String   @id @default(cuid())
+  nama            String
+  kontak          String
+  email           String?
+  alamat          String
+  leadTimeDefault Int // estimasi hari pengiriman default
+  aktif           Boolean  @default(true)
+  createdAt       DateTime @default(now())
+  updatedAt       DateTime @updatedAt
+
+  stokMasuk StokMasuk[]
+  pemesanan Pemesanan[]
+}
+
+// ─── STOK ─────────────────────────────────────────────────
+
+// Mencatat setiap stok masuk (kiriman dari supplier)
+model StokMasuk {
+  id          String   @id @default(cuid())
+  obatId      String
+  supplierId  String
+  userId      String
+  batchId     String? // referensi ke batch obat
+  pemesananId String? // opsional: terhubung ke pemesanan jika ada
+  jumlah      Int
+  hargaBeli   Decimal  @db.Decimal(12, 2)
+  tanggal     DateTime @default(now())
+  keterangan  String?
+  createdAt   DateTime @default(now())
+
+  obat      Obat       @relation(fields: [obatId], references: [id])
+  supplier  Supplier   @relation(fields: [supplierId], references: [id])
+  user      User       @relation(fields: [userId], references: [id])
+  batch     BatchObat? @relation(fields: [batchId], references: [id])
+  pemesanan Pemesanan? @relation(fields: [pemesananId], references: [id])
+}
+
+// Audit trail semua pergerakan stok (masuk, keluar, adjustment)
+// Stok keluar sementara diisi manual via halaman adjustment
+model RiwayatStok {
+  id          String         @id @default(cuid())
+  obatId      String
+  batchId     String? // referensi ke batch obat (opsional)
+  tipe        TipePergerakan
+  jumlah      Int
+  stokSebelum Int
+  stokSesudah Int
+  referensiId String? // ID dari StokMasuk atau transaksi kasir (Fase 2)
+  keterangan  String?
+  tanggal     DateTime       @default(now())
+  createdAt   DateTime       @default(now())
+
+  obat  Obat       @relation(fields: [obatId], references: [id])
+  batch BatchObat? @relation(fields: [batchId], references: [id])
+
+  @@index([obatId, tanggal])
+}
+
+// ─── PREDIKSI & NOTIFIKASI ────────────────────────────────
+
+// Hasil kalkulasi forecasting per obat
+// Di-recalculate secara periodik (cron/trigger)
+model PrediksiStok {
+  id                   String   @id @default(cuid())
+  obatId               String
+  periodeHariHitung    Int // berapa hari ke belakang yang dihitung (default: 90)
+  rataPermintaanHarian Decimal  @db.Decimal(10, 4)
+  safetyStock          Int
+  reorderPoint         Int // ROP = (avg demand * lead time) + safety stock
+  rekomendasiOrder     Int // jumlah yang direkomendasikan untuk dipesan
+  tanggalHitung        DateTime @default(now())
+  createdAt            DateTime @default(now())
+
+  obat Obat @relation(fields: [obatId], references: [id])
+
+  @@index([obatId, tanggalHitung])
+}
+
+model Notifikasi {
+  id        String         @id @default(cuid())
+  obatId    String
+  batchId   String? // referensi ke batch (untuk notif kadaluarsa)
+  tipe      TipeNotifikasi
+  pesan     String
+  isRead    Boolean        @default(false)
+  createdAt DateTime       @default(now())
+
+  obat  Obat       @relation(fields: [obatId], references: [id])
+  batch BatchObat? @relation(fields: [batchId], references: [id])
+
+  @@index([isRead, createdAt])
+}
+
+// ─── PEMESANAN ────────────────────────────────────────────
+
+model Pemesanan {
+  id              String          @id @default(cuid())
+  supplierId      String
+  userId          String
+  status          StatusPemesanan @default(MENUNGGU_ACC)
+  tanggalPesan    DateTime        @default(now())
+  tanggalDiterima DateTime?
+  keterangan      String?
+  createdAt       DateTime        @default(now())
+  updatedAt       DateTime        @updatedAt
+
+  supplier  Supplier          @relation(fields: [supplierId], references: [id])
+  user      User              @relation(fields: [userId], references: [id])
+  detail    DetailPemesanan[]
+  stokMasuk StokMasuk[]
+}
+
+model DetailPemesanan {
+  id          String   @id @default(cuid())
+  pemesananId String
+  obatId      String
+  jumlahPesan Int
+  hargaSatuan Decimal  @db.Decimal(12, 2)
+  createdAt   DateTime @default(now())
+
+  pemesanan Pemesanan @relation(fields: [pemesananId], references: [id])
+  obat      Obat      @relation(fields: [obatId], references: [id])
+}
